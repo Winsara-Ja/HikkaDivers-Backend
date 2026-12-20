@@ -36,7 +36,7 @@ function bookingFields(body) {
 }
 
 export function createApp({
-  db,
+  store,
   origin = process.env.APP_ORIGIN,
   gatewayToken = process.env.GATEWAY_TOKEN,
   secureCookies = process.env.NODE_ENV === 'production',
@@ -85,41 +85,27 @@ export function createApp({
   });
   api.use(express.json({ limit: '12kb' }), cookieParser());
 
-  const addBooking = db.prepare(`
-    INSERT INTO bookings (id, name, email, dive_date, group_size, experience, dive_type, notes, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING
-  `);
-  const list = db.prepare(`
-    SELECT id, name, email, dive_date AS date, group_size AS groupSize,
-           experience, dive_type AS diveType, notes, created_at AS createdAt
-    FROM bookings ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
-  `);
-  const getAdmin = db.prepare('SELECT username, password_hash FROM admin WHERE id = 1');
-  const getSession = db.prepare('SELECT token_hash FROM sessions WHERE token_hash = ? AND expires_at > ?');
-  const addSession = db.prepare('INSERT INTO sessions (token_hash, expires_at) VALUES (?, ?)');
-  const deleteSession = db.prepare('DELETE FROM sessions WHERE token_hash = ?');
-  const purge = db.prepare('DELETE FROM sessions WHERE expires_at <= ?');
   const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: secureCookies, path: '/api/admin' };
 
-  function requireAdmin(req, res, next) {
+  async function requireAdmin(req, res, next) {
     const token = req.cookies[sessionCookie];
     if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) {
       return res.status(401).json({ error: 'Sign in to view booking requests.' });
     }
     req.sessionHash = digest(token);
-    if (!getSession.get(req.sessionHash, Date.now())) {
+    if (!(await store.hasSession(req.sessionHash, new Date()))) {
       return res.status(401).json({ error: 'Sign in to view booking requests.' });
     }
     next();
   }
 
-  api.post('/bookings', rateLimit({ windowMs: 15 * 60_000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false, message: rateError }), (req, res) => {
+  api.post('/bookings', rateLimit({ windowMs: 15 * 60_000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false, message: rateError }), async (req, res) => {
     const { value, errors } = bookingFields(req.body);
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value.id)) {
       return res.status(400).json({ error: 'The request could not be identified. Refresh and try again.' });
     }
     if (Object.keys(errors).length) return res.status(422).json({ error: 'Check the highlighted fields.', fields: errors });
-    addBooking.run(value.id, value.name, value.email, value.date, value.groupSize, value.experience, value.diveType, value.notes, new Date().toISOString());
+    await store.addBooking({ ...value, createdAt: new Date() });
     res.status(201).json({ id: value.id });
   });
 
@@ -129,32 +115,31 @@ export function createApp({
     if (!username || username.length > 64 || !password || password.length > 128) {
       return res.status(401).json({ error: 'Username or password is incorrect.' });
     }
-    const admin = getAdmin.get();
-    const valid = await checkPassword(password, admin?.password_hash || dummyPasswordHash);
-    const currentAdmin = getAdmin.get();
-    if (!valid || admin?.username !== username || admin?.password_hash !== currentAdmin?.password_hash) {
+    const admin = await store.getAdmin();
+    const valid = await checkPassword(password, admin?.passwordHash || dummyPasswordHash);
+    const currentAdmin = await store.getAdmin();
+    if (!valid || admin?.username !== username || admin?.revision !== currentAdmin?.revision) {
       return res.status(401).json({ error: 'Username or password is incorrect.' });
     }
     const oldToken = req.cookies[sessionCookie];
-    if (typeof oldToken === 'string') deleteSession.run(digest(oldToken));
+    if (typeof oldToken === 'string') await store.deleteSession(digest(oldToken));
     const token = randomBytes(32).toString('hex');
-    purge.run(Date.now());
-    addSession.run(digest(token), Date.now() + maxSessionAge);
+    await store.addSession(digest(token), new Date(Date.now() + maxSessionAge), admin.revision);
     res.cookie(sessionCookie, token, { ...cookieOptions, maxAge: maxSessionAge }).json({ authenticated: true });
   });
 
-  api.post('/admin/logout', (req, res) => {
+  api.post('/admin/logout', async (req, res) => {
     const token = req.cookies[sessionCookie];
-    if (typeof token === 'string') deleteSession.run(digest(token));
+    if (typeof token === 'string') await store.deleteSession(digest(token));
     res.clearCookie(sessionCookie, cookieOptions).status(204).end();
   });
 
-  api.get('/admin/bookings', requireAdmin, (req, res) => {
+  api.get('/admin/bookings', requireAdmin, async (req, res) => {
     const page = Number(req.query.page ?? 1);
     if (!Number.isSafeInteger(page) || page < 1 || page > 100_000) {
       return res.status(400).json({ error: 'Invalid page number.' });
     }
-    const rows = list.all(pageSize + 1, (page - 1) * pageSize);
+    const rows = await store.listBookings((page - 1) * pageSize, pageSize + 1);
     res.json({ bookings: rows.slice(0, pageSize), hasNext: rows.length > pageSize });
   });
 
@@ -163,7 +148,7 @@ export function createApp({
     if (res.headersSent) return next(error);
     if (error.type === 'entity.too.large') return res.status(413).json({ error: 'This request is too large.' });
     if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'This request could not be read.' });
-    console.error(error.message);
+    console.error('Booking API error:', error.name);
     res.status(500).json({ error: 'Something went wrong. Try again in a moment.' });
   });
   return app;

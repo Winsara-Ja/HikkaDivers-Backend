@@ -2,22 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { createApp } from './app.js';
-import { openStore } from './store.js';
+import { createMongoFixture, testUri } from './support/mongo-fixture.js';
 import { hashPassword } from './passwords.js';
 import { todayInHikkaduwa } from './booking-options.js';
 
-test('booking validation, persistence, duplicate retries and admin session boundaries', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'hikka-api-'));
-  const database = join(directory, 'test.sqlite');
-  let db = openStore(database);
+test('booking validation, persistence, duplicate retries and admin session boundaries', { skip: !testUri }, async () => {
+  const fixture = createMongoFixture();
+  let store = await fixture.open();
   let server;
   let base;
   async function serve() {
-    server = createApp({ db, origin: null, secureCookies: false }).listen(0, '127.0.0.1');
+    server = createApp({ store, origin: null, secureCookies: false }).listen(0, '127.0.0.1');
     await once(server, 'listening');
     base = `http://127.0.0.1:${server.address().port}/api`;
   }
@@ -31,7 +27,7 @@ test('booking validation, persistence, duplicate retries and admin session bound
 
   try {
     const password = randomUUID();
-    db.prepare('INSERT INTO admin VALUES (1, ?, ?)').run('test-admin', await hashPassword(password));
+    await store.setAdmin('test-admin', await hashPassword(password));
     await serve();
     assert.equal((await fetch(`${base}/admin/bookings`)).status, 401);
     const rejected = await post('bookings', { id: randomUUID(), name: 'A', date: '2028-02-30' });
@@ -53,8 +49,8 @@ test('booking validation, persistence, duplicate retries and admin session bound
     const Cookie = cookieHeader.split(';')[0];
 
     await new Promise((resolve) => server.close(resolve));
-    db.close();
-    db = openStore(database);
+    await store.close();
+    store = await fixture.open();
     await serve();
     const beforeLogout = await fetch(`${base}/admin/bookings`, { headers: { Cookie } });
     assert.equal(beforeLogout.status, 200);
@@ -69,20 +65,23 @@ test('booking validation, persistence, duplicate retries and admin session bound
 
     const renewed = await post('admin/login', { username: 'test-admin', password });
     const renewedCookie = renewed.headers.get('set-cookie').split(';')[0];
-    db.exec('UPDATE sessions SET expires_at = 0');
+    await store.setAdmin('test-admin', await hashPassword(randomUUID()));
+    await store.addSession('expired-session', new Date(0), (await store.getAdmin()).revision);
+    assert.equal(await store.hasSession('expired-session', new Date()), false);
     assert.equal((await fetch(`${base}/admin/bookings`, { headers: { Cookie: renewedCookie } })).status, 401);
   } finally {
     if (server?.listening) await new Promise((resolve) => server.close(resolve));
-    db.close();
-    await rm(directory, { recursive: true, force: true });
+    await store.close();
+    await fixture.drop();
   }
 });
 
-test('production gateway requires its credential and public HTTPS origin', async () => {
-  const db = openStore(':memory:');
+test('production gateway requires its credential and public HTTPS origin', { skip: !testUri }, async () => {
+  const fixture = createMongoFixture();
+  const store = await fixture.open();
   const token = randomUUID();
   const site = 'https://diving.example.test';
-  const server = createApp({ db, gatewayToken: token, origin: null, secureCookies: true }).listen(0, '127.0.0.1');
+  const server = createApp({ store, gatewayToken: token, origin: null, secureCookies: true }).listen(0, '127.0.0.1');
   try {
     await once(server, 'listening');
     const base = `http://127.0.0.1:${server.address().port}/api`;
@@ -103,6 +102,7 @@ test('production gateway requires its credential and public HTTPS origin', async
     assert.match(logout.headers.get('set-cookie'), /; Secure/);
   } finally {
     if (server.listening) await new Promise((resolve) => server.close(resolve));
-    db.close();
+    await store.close();
+    await fixture.drop();
   }
 });
