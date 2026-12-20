@@ -1,0 +1,54 @@
+services:
+  - type: pserv
+    name: hikka-divers-api
+    runtime: node
+    region: singapore
+    branch: main
+    plan: starter
+    buildCommand: npm ci
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: "10000"
+      - key: DATABASE_PATH
+        value: /var/data/hikka.sqlite
+      - key: ADMIN_USERNAME
+        value: admin
+      - key: ADMIN_PASSWORD
+        generateValue: true
+      - key: GATEWAY_TOKEN
+        generateValue: true
+    disk:
+      name: hikka-bookings
+      mountPath: /var/data
+      sizeGB: 1
+
+  - type: web
+    name: hikka-divers-frontend
+    repo: https://github.com/Winsara-Ja/HikkaDivers-Frontend
+    runtime: node
+    region: singapore
+    branch: main
+    plan: free
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: BACKEND_HOSTPORT
+        fromService:
+          type: pserv
+          name: hikka-divers-api
+          property: hostport
+      - key: GATEWAY_TOKEN
+        fromService:
+          type: pserv
+          name: hikka-divers-api
+          envVarKey: GATEWAY_TOKEN

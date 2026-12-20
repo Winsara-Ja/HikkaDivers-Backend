@@ -1,0 +1,11 @@
+node_modules/
+.reanimate/
+dist/
+.env
+.local/
+.DS_Store
+.env.*
+!.env.example
+review/
+.agents/
+.taste-skill/
