@@ -1,8 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
-import { rateLimit } from 'express-rate-limit';
+import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import { checkPassword } from './passwords.js';
 import { experiences, diveTypes, todayInHikkaduwa } from './booking-options.js';
 
@@ -51,8 +52,7 @@ export function createApp({
   const gatewayHash = gatewayToken ? Buffer.from(digest(gatewayToken), 'hex') : null;
   const app = express();
   app.disable('x-powered-by');
-  if (gatewayHash) app.set('trust proxy', 1);
-  else if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY);
+  if (!gatewayHash && process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY);
   app.use(helmet({ contentSecurityPolicy: {
     directives: { upgradeInsecureRequests: secureCookies ? [] : null },
   }, strictTransportSecurity: secureCookies ? undefined : false }));
@@ -74,6 +74,8 @@ export function createApp({
         // The gateway supplies a parsed public origin.
       }
       if (!publicOrigin) return res.status(403).json({ error: 'Request origin is not allowed.' });
+      const clientIp = req.get('x-hikka-client-ip') || '';
+      if (isIP(clientIp)) req.gatewayClientIp = clientIp;
     }
     const requestOrigin = req.get('origin');
     const allowed = appOrigin || publicOrigin || `${req.protocol}://${req.get('host')}`;
@@ -99,7 +101,9 @@ export function createApp({
     next();
   }
 
-  api.post('/bookings', rateLimit({ windowMs: 15 * 60_000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false, message: rateError }), async (req, res) => {
+  const gatewayRateKey = gatewayHash ? { keyGenerator: (req) => ipKeyGenerator(req.gatewayClientIp || req.ip) } : {};
+
+  api.post('/bookings', rateLimit({ ...gatewayRateKey, windowMs: 15 * 60_000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false, message: rateError }), async (req, res) => {
     const { value, errors } = bookingFields(req.body);
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value.id)) {
       return res.status(400).json({ error: 'The request could not be identified. Refresh and try again.' });
@@ -109,7 +113,7 @@ export function createApp({
     res.status(201).json({ id: value.id });
   });
 
-  api.post('/admin/login', rateLimit({ windowMs: 15 * 60_000, limit: 8, standardHeaders: 'draft-8', legacyHeaders: false, skipSuccessfulRequests: true, message: rateError }), async (req, res) => {
+  api.post('/admin/login', rateLimit({ ...gatewayRateKey, windowMs: 15 * 60_000, limit: 8, standardHeaders: 'draft-8', legacyHeaders: false, skipSuccessfulRequests: true, message: rateError }), async (req, res) => {
     const username = clean(req.body?.username);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!username || username.length > 64 || !password || password.length > 128) {

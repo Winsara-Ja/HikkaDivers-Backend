@@ -1,12 +1,13 @@
 services:
-  - type: pserv
+  - type: web
     name: hikka-divers-api
     runtime: node
     region: singapore
     branch: main
-    plan: starter
+    plan: free
     buildCommand: npm ci
     startCommand: npm start
+    healthCheckPath: /healthz
     envVars:
       - key: NODE_ENV
         value: production
@@ -40,13 +41,13 @@ services:
         value: production
       - key: HOST
         value: 0.0.0.0
-      - key: BACKEND_HOSTPORT
+      - key: BACKEND_URL
         fromService:
-          type: pserv
+          type: web
           name: hikka-divers-api
-          property: hostport
+          envVarKey: RENDER_EXTERNAL_URL
       - key: GATEWAY_TOKEN
         fromService:
-          type: pserv
+          type: web
           name: hikka-divers-api
           envVarKey: GATEWAY_TOKEN
